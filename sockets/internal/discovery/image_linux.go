@@ -25,7 +25,7 @@ var executableImages = struct {
 // Only image bytes are inspected. The target program is never executed, even
 // for version detection. Cached results are immutable and keyed by identity.
 func inspectImage(path string) *ImageInfo {
-	file, err := os.Open(path)
+	file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return &ImageInfo{Format: "unavailable", Warnings: []string{err.Error()}}
 	}
@@ -34,6 +34,10 @@ func inspectImage(path string) *ImageInfo {
 	if err != nil {
 		return &ImageInfo{Format: "unavailable", Warnings: []string{err.Error()}}
 	}
+	if !stat.Mode().IsRegular() {
+		return &ImageInfo{Format: "unavailable", Warnings: []string{"executable image is not a regular file"}}
+	}
+	reader := &imageReader{file: file, remaining: 64 << 20}
 	key := ""
 	if st, ok := stat.Sys().(*syscall.Stat_t); ok {
 		key = fmt.Sprintf("%d:%d:%d:%d:%d:%d", st.Dev, st.Ino, stat.Size(), stat.ModTime().UnixNano(), st.Ctim.Sec, st.Ctim.Nsec)
@@ -47,7 +51,11 @@ func inspectImage(path string) *ImageInfo {
 		}
 	}
 	image := &ImageInfo{Format: "unknown", Size: stat.Size(), ModifiedAt: stat.ModTime(), Findings: []ImageFinding{}, BuildSettings: map[string]string{}}
-	if info, err := buildinfo.Read(file); err == nil {
+	if err := validateELF(reader, stat.Size()); err != nil {
+		image.Warnings = append(image.Warnings, "image metadata skipped: "+err.Error())
+		return image
+	}
+	if info, err := buildinfo.Read(reader); err == nil {
 		image.GoVersion = info.GoVersion
 		image.MainModule = info.Main.Path
 		if info.Main.Version != "(devel)" {
@@ -69,7 +77,7 @@ func inspectImage(path string) *ImageInfo {
 			image.BuildSettings[setting.Key] = setting.Value
 		}
 	}
-	if executable, err := elf.NewFile(file); err == nil {
+	if executable, err := elf.NewFile(reader); err == nil {
 		image.Format = "ELF"
 		image.Architecture = executable.Machine.String() + " / " + executable.Class.String()
 		image.Type = executable.Type.String()
@@ -91,10 +99,10 @@ func inspectImage(path string) *ImageInfo {
 				}
 			}
 		}
-		if section := executable.Section(".dynstr"); section == nil || section.Size <= 16<<20 {
-			image.Libraries, _ = executable.ImportedLibraries()
-		} else {
-			image.Warnings = append(image.Warnings, "ELF imports exceed the metadata read limit")
+		var importErr error
+		image.Libraries, importErr = imageLibraries(executable)
+		if importErr != nil {
+			image.Warnings = append(image.Warnings, importErr.Error())
 		}
 		if section := executable.Section(".comment"); section != nil {
 			for _, comment := range bytes.Split(sectionBytes(section, 65536), []byte{0}) {
@@ -103,36 +111,7 @@ func inspectImage(path string) *ImageInfo {
 				}
 			}
 		}
-		var symbols []string
-		for _, kind := range []elf.SectionType{elf.SHT_SYMTAB, elf.SHT_DYNSYM} {
-			allowed := true
-			present := false
-			for _, section := range executable.Sections {
-				if section.Type == kind {
-					present = true
-					if section.Size > 8<<20 || (uint64(section.Link) < uint64(len(executable.Sections)) && executable.Sections[section.Link].Size > 16<<20) {
-						allowed = false
-					}
-				}
-			}
-			if !present {
-				continue
-			}
-			if !allowed {
-				image.Warnings = append(image.Warnings, "ELF symbol table exceeds metadata read limit")
-				continue
-			}
-			var entries []elf.Symbol
-			if kind == elf.SHT_SYMTAB {
-				entries, _ = executable.Symbols()
-			} else {
-				entries, _ = executable.DynamicSymbols()
-			}
-			for _, symbol := range entries {
-				symbols = append(symbols, symbol.Name)
-			}
-		}
-		inferImageSymbols(image, symbols)
+		imageSymbols(executable, image)
 		if image.GoVersion == "" {
 			if section := executable.Section(".rodata"); section != nil && bytes.Contains(sectionBytes(section, 4<<20), []byte("/rustc/")) {
 				addImageFinding(image, "Rust", "inferred component", "Rust source-path marker /rustc/ in read-only data")
@@ -153,6 +132,9 @@ func inspectImage(path string) *ImageInfo {
 		}
 	} else if len(image.Findings) == 0 {
 		image.Warnings = append(image.Warnings, "image format was not recognized as ELF or a Go executable")
+	}
+	if reader.exhausted {
+		image.Warnings = append(image.Warnings, "executable metadata read budget exceeded; image details may be incomplete")
 	}
 	if key != "" {
 		executableImages.Lock()
@@ -225,6 +207,10 @@ func inferImageSymbols(image *ImageInfo, symbols []string) {
 func readDwarfLanguages(executable *elf.File, image *ImageInfo) {
 	var total uint64
 	for _, section := range executable.Sections {
+		if strings.HasPrefix(section.Name, ".zdebug_") || strings.HasPrefix(section.Name, ".debug_") && section.Flags&elf.SHF_COMPRESSED != 0 {
+			image.Warnings = append(image.Warnings, "compressed DWARF skipped to bound decompression memory")
+			return
+		}
 		if strings.HasPrefix(section.Name, ".debug_") {
 			total += section.Size
 			if section.Size > 16<<20 || total > 32<<20 {
@@ -266,4 +252,20 @@ func readDwarfLanguages(executable *elf.File, image *ImageInfo) {
 		}
 		reader.SkipChildren()
 	}
+}
+
+// A cumulative read budget covers ELF/Go readers which seek through metadata.
+type imageReader struct {
+	file      *os.File
+	remaining int64
+	exhausted bool
+}
+
+func (r *imageReader) ReadAt(p []byte, off int64) (int, error) {
+	if int64(len(p)) > r.remaining {
+		r.exhausted = true
+		return 0, fmt.Errorf("executable metadata read budget exceeded")
+	}
+	r.remaining -= int64(len(p))
+	return r.file.ReadAt(p, off)
 }

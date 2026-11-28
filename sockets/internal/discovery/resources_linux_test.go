@@ -53,7 +53,11 @@ func TestProcessInventoriesIgnoreListeningMode(t *testing.T) {
 		name := fmt.Sprintf("data/file %d", fd)
 		write(name, "contents")
 		link(fmt.Sprintf("100/fd/%d", fd), filepath.Join(root, name))
-		write(fmt.Sprintf("100/fdinfo/%d", fd), fmt.Sprintf("pos:\t%d\nflags:\t%o\nmnt_id:\t77\nino:\t%d\n", fd, flags, 1000+fd))
+		var stat unix.Stat_t
+		if err := unix.Stat(filepath.Join(root, name), &stat); err != nil {
+			t.Fatal(err)
+		}
+		write(fmt.Sprintf("100/fdinfo/%d", fd), fmt.Sprintf("pos:\t%d\nflags:\t%o\nmnt_id:\t77\nino:\t%d\n", fd, flags, stat.Ino))
 	}
 	link("100/cwd", root)
 	link("100/root", root)

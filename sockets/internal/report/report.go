@@ -182,8 +182,11 @@ func Save(path string, r Report) (string, error) { return SaveContext(context.Ba
 func SaveContext(ctx context.Context, path string, r Report) (string, error) {
 	var saved string
 	err := worker.Call(ctx, SaveTimeout, "save-report", saveRequest{path, r}, &saved)
-	if errors.Is(err, os.ErrExist) {
-		err = &os.PathError{Op: "save report", Path: path, Err: os.ErrExist}
+	for _, cause := range []error{os.ErrExist, os.ErrPermission, os.ErrNotExist} {
+		if errors.Is(err, cause) {
+			err = &os.PathError{Op: "save report", Path: path, Err: cause}
+			break
+		}
 	}
 	return saved, err
 }
@@ -221,10 +224,7 @@ func save(path string, r Report) (string, error) {
 	if err := file.Sync(); err != nil {
 		return "", err
 	}
-	if err := file.Close(); err != nil {
-		return "", err
-	}
-	if err := os.Link(file.Name(), path); err != nil {
+	if err := publishReport(file, path); err != nil {
 		return "", err
 	}
 	return path, nil

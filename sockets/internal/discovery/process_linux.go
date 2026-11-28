@@ -4,6 +4,7 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"os/user"
@@ -11,6 +12,9 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 func attachOwners(ctx context.Context, proc string, s *Snapshot, all bool) error {
@@ -20,14 +24,19 @@ func attachOwners(ctx context.Context, proc string, s *Snapshot, all bool) error
 			byInode[sock.Inode] = append(byInode[sock.Inode], i)
 		}
 	}
-	entries, err := os.ReadDir(proc)
+	entries, err := readDirectory(proc)
 	if err != nil {
 		return err
 	}
 	denied := 0
 	host := readRuntimeHost(proc)
 	users := map[string]string{}
-	parents := map[int]*ParentProcess{}
+	parents := map[string]*ParentProcess{}
+	fallback := newUnixFDFallback(s)
+	if proc != "/proc" {
+		fallback.enabled = false
+	}
+	defer fallback.warnings(s)
 	for _, entry := range entries {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -36,75 +45,14 @@ func attachOwners(ctx context.Context, proc string, s *Snapshot, all bool) error
 		if err != nil || pid <= 0 {
 			continue
 		}
-		base := filepath.Join(proc, entry.Name())
-		fds, err := os.ReadDir(filepath.Join(base, "fd"))
+		inaccessible, err := attachProcess(ctx, proc, pid, s, byInode, all, host, users, parents, fallback)
 		if err != nil {
-			if os.IsPermission(err) {
-				denied++
-			}
-			continue
-		}
-		s.ProcessesScanned++
-		matches := map[uint64][]int{}
-		var records []fdRecord
-		for _, fd := range fds {
-			if err := ctx.Err(); err != nil {
-				return err
-			}
-			n, err := strconv.Atoi(fd.Name())
-			if err != nil {
-				continue
-			}
-			target, err := os.Readlink(filepath.Join(base, "fd", fd.Name()))
-			records = append(records, fdRecord{fd: n, target: target, err: err})
-			if err != nil {
-				continue
-			}
-			if !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
-				continue
-			}
-			ino, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]"), 10, 64)
-			if err != nil {
-				continue
-			}
-			matches[ino] = append(matches[ino], n)
-		}
-		visibleOwner := false
-		for ino := range matches {
-			for _, i := range byInode[ino] {
-				if all || defaultVisible(s.Sockets[i]) {
-					visibleOwner = true
-					break
-				}
-			}
-			if visibleOwner {
-				break
-			}
-		}
-		if !visibleOwner {
-			continue
-		}
-		p := readProcess(base, pid, len(fds))
-		p.Runtime = readRuntime(base, p, host)
-		p.Image = inspectImage(filepath.Join(base, "exe"))
-		if err := readProcessResources(ctx, base, p, records, matches, byInode, s.Sockets); err != nil {
 			return err
 		}
-		p.User = processUser(p.Status["Uid"], users)
-		if p.PPID > 0 {
-			parent, ok := parents[p.PPID]
-			if !ok {
-				parent = readParentProcess(filepath.Join(proc, strconv.Itoa(p.PPID)), p.PPID, users)
-				parents[p.PPID] = parent
-			}
-			p.Parent = parent
+		if inaccessible {
+			denied++
 		}
-		for ino, fds := range matches {
-			sort.Ints(fds)
-			for _, i := range byInode[ino] {
-				s.Sockets[i].Owners = append(s.Sockets[i].Owners, Owner{Process: p, FDs: fds})
-			}
-		}
+
 	}
 	for i := range s.Sockets {
 		sort.Slice(s.Sockets[i].Owners, func(a, b int) bool { return s.Sockets[i].Owners[a].Process.PID < s.Sockets[i].Owners[b].Process.PID })
@@ -118,7 +66,7 @@ func attachOwners(ctx context.Context, proc string, s *Snapshot, all bool) error
 func readProcess(base string, pid, fdCount int) *Process {
 	p := &Process{PID: pid, FDCount: fdCount, Status: map[string]string{}, Namespaces: map[string]string{}, Sockets: []ProcessSocket{}, Files: []ProcessFile{}}
 	read := func(name string) string {
-		b, err := os.ReadFile(filepath.Join(base, name))
+		b, err := readMetadata(filepath.Join(base, name))
 		if err != nil {
 			p.Errors = append(p.Errors, name+": "+err.Error())
 			return ""
@@ -147,7 +95,7 @@ func readProcess(base string, pid, fdCount int) *Process {
 	p.Executable = link("exe")
 	p.CWD = link("cwd")
 	p.Root = link("root")
-	if entries, err := os.ReadDir(filepath.Join(base, "ns")); err == nil {
+	if entries, err := readDirectory(filepath.Join(base, "ns")); err == nil {
 		for _, e := range entries {
 			p.Namespaces[e.Name()] = link("ns/" + e.Name())
 		}
@@ -178,7 +126,7 @@ func processUser(value string, users map[string]string) string {
 func readParentProcess(base string, pid int, users map[string]string) *ParentProcess {
 	p := &ParentProcess{PID: pid}
 	read := func(name string) string {
-		data, err := os.ReadFile(filepath.Join(base, name))
+		data, err := readMetadata(filepath.Join(base, name))
 		if err != nil {
 			p.Errors = append(p.Errors, name+": "+err.Error())
 		}
@@ -207,5 +155,111 @@ func readParentProcess(base string, pid int, users map[string]string) *ParentPro
 		}
 		*link.target = value
 	}
+	return p
+}
+
+func attachProcess(ctx context.Context, proc string, pid int, s *Snapshot, byInode map[uint64][]int, all bool, host runtimeHost, users map[string]string, parents map[string]*ParentProcess, fallback *unixFDFallback) (bool, error) {
+	directory, err := os.OpenFile(filepath.Join(proc, strconv.Itoa(pid)), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return os.IsPermission(err), nil
+	}
+	defer directory.Close()
+	// Resolving every relative proc entry through this handle binds reads
+	// to one PID generation even if the numeric PID is reused.
+	base := filepath.Join("/proc/self/fd", strconv.Itoa(int(directory.Fd())))
+	fds, err := readDirectory(filepath.Join(base, "fd"))
+	if err != nil {
+		if errors.Is(err, errMetadataLimit) {
+			s.Warnings = append(s.Warnings, err.Error())
+		}
+		return os.IsPermission(err), nil
+	}
+	s.ProcessesScanned++
+	matches := map[uint64][]int{}
+	var records []fdRecord
+	for _, fd := range fds {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+		n, err := strconv.Atoi(fd.Name())
+		if err != nil {
+			continue
+		}
+		target, err := os.Readlink(filepath.Join(base, "fd", fd.Name()))
+		records = append(records, fdRecord{fd: n, target: target, err: err})
+		if err != nil {
+			continue
+		}
+		if !strings.HasPrefix(target, "socket:[") || !strings.HasSuffix(target, "]") {
+			continue
+		}
+		ino, err := strconv.ParseUint(strings.TrimSuffix(strings.TrimPrefix(target, "socket:["), "]"), 10, 64)
+		if err != nil {
+			continue
+		}
+		matches[ino] = append(matches[ino], n)
+	}
+	if err := fallback.scan(ctx, pid, matches, byInode, s, all); err != nil {
+		return false, err
+	}
+	visibleOwner := false
+	for ino := range matches {
+		for _, i := range byInode[ino] {
+			if all || defaultVisible(s.Sockets[i]) {
+				visibleOwner = true
+				break
+			}
+		}
+		if visibleOwner {
+			break
+		}
+	}
+	if !visibleOwner {
+		return false, nil
+	}
+	p := readProcess(base, pid, len(fds))
+	p.Runtime = readRuntime(base, p, host)
+	p.Image = inspectImage(filepath.Join(base, "exe"))
+	if err := readProcessResources(ctx, base, p, records, matches, byInode, s.Sockets); err != nil {
+		return false, err
+	}
+	p.User = processUser(p.Status["Uid"], users)
+	if p.PPID > 0 {
+		p.Parent = readPinnedParent(proc, p.PPID, users, parents)
+	}
+	if proc == "/proc" {
+		status, err := readMetadata(filepath.Join(base, "stat"))
+		if err != nil || len(status) == 0 {
+			return false, nil
+		}
+	}
+
+	for ino, fds := range matches {
+		sort.Ints(fds)
+		for _, i := range byInode[ino] {
+			s.Sockets[i].Owners = append(s.Sockets[i].Owners, Owner{Process: p, FDs: fds})
+		}
+	}
+	return false, nil
+}
+
+func readPinnedParent(proc string, pid int, users map[string]string, cache map[string]*ParentProcess) *ParentProcess {
+	directory, err := os.OpenFile(filepath.Join(proc, strconv.Itoa(pid)), unix.O_PATH|unix.O_DIRECTORY|unix.O_CLOEXEC, 0)
+	if err != nil {
+		return &ParentProcess{PID: pid, Errors: []string{"parent process: " + err.Error()}}
+	}
+	defer directory.Close()
+	info, err := directory.Stat()
+	if err != nil {
+		return &ParentProcess{PID: pid, Errors: []string{"parent identity: " + err.Error()}}
+	}
+	stat := info.Sys().(*syscall.Stat_t)
+	key := fmt.Sprintf("%d:%d:%d", pid, stat.Dev, stat.Ino)
+	if p := cache[key]; p != nil {
+		return p
+	}
+	base := filepath.Join("/proc/self/fd", strconv.Itoa(int(directory.Fd())))
+	p := readParentProcess(base, pid, users)
+	cache[key] = p
 	return p
 }

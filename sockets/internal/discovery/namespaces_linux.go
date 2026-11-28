@@ -4,12 +4,14 @@ package discovery
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -47,7 +49,7 @@ func findNamespaces(ctx context.Context, proc, current string, warnings *[]strin
 		}
 	}
 	add(current, filepath.Join(proc, "self/ns/net"), filepath.Join(proc, "net"), "")
-	entries, err := os.ReadDir(proc)
+	entries, err := readDirectory(proc)
 	if err != nil {
 		return nil, err
 	}
@@ -66,8 +68,11 @@ func findNamespaces(ctx context.Context, proc, current string, warnings *[]strin
 		} else if os.IsPermission(err) {
 			denied++
 		}
-		if threads, err := os.ReadDir(filepath.Join(base, "task")); err == nil {
+		if threads, err := readDirectory(filepath.Join(base, "task")); err == nil {
 			for _, thread := range threads {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				// The leader was already examined above.
 				if thread.Name() == entry.Name() {
 					continue
@@ -82,14 +87,21 @@ func findNamespaces(ctx context.Context, proc, current string, warnings *[]strin
 			}
 		} else if os.IsPermission(err) {
 			denied++
+		} else if errors.Is(err, errMetadataLimit) {
+			*warnings = append(*warnings, err.Error())
 		}
-		if fds, err := os.ReadDir(filepath.Join(base, "fd")); err == nil {
+		if fds, err := readDirectory(filepath.Join(base, "fd")); err == nil {
 			for _, fd := range fds {
+				if err := ctx.Err(); err != nil {
+					return nil, err
+				}
 				ref := filepath.Join(base, "fd", fd.Name())
 				if id, err := os.Readlink(ref); err == nil && isNetworkNamespace(id) {
 					add(id, ref, "", "")
 				}
 			}
+		} else if errors.Is(err, errMetadataLimit) {
+			*warnings = append(*warnings, err.Error())
 		}
 	}
 	if denied > 0 {
@@ -99,7 +111,7 @@ func findNamespaces(ctx context.Context, proc, current string, warnings *[]strin
 		// Mountinfo includes arbitrary nsfs bind mounts, not just ip-netns's
 		// conventional /run/netns location. Only network namespaces are added.
 		paths := map[string]bool{}
-		if data, err := os.ReadFile(filepath.Join(proc, "self/mountinfo")); err == nil {
+		if data, err := readMetadata(filepath.Join(proc, "self/mountinfo")); err == nil {
 			for _, line := range strings.Split(string(data), "\n") {
 				left, right, ok := strings.Cut(line, " - ")
 				if !ok {
@@ -114,7 +126,7 @@ func findNamespaces(ctx context.Context, proc, current string, warnings *[]strin
 			*warnings = append(*warnings, "cannot discover mounted network namespaces: "+err.Error())
 		}
 		for _, dir := range []string{"/run/netns", "/var/run/netns", "/run/docker/netns", "/var/run/docker/netns"} {
-			if entries, err := os.ReadDir(dir); err == nil {
+			if entries, err := readDirectory(dir); err == nil {
 				for _, entry := range entries {
 					paths[filepath.Join(dir, entry.Name())] = true
 				}
@@ -128,7 +140,10 @@ func findNamespaces(ctx context.Context, proc, current string, warnings *[]strin
 		}
 		sort.Strings(mounts)
 		for _, path := range mounts {
-			file, err := os.Open(path)
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+			file, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0)
 			if err != nil {
 				*warnings = append(*warnings, "namespace mount "+path+": "+err.Error())
 				continue
@@ -179,7 +194,7 @@ func scanNamespace(ctx context.Context, proc string, target namespaceTarget, cur
 				continue
 			}
 		}
-		dump := readSocketTables(ctx, source.path, all)
+		dump := readSocketTables(ctx, source.path, all, proc != "/proc")
 		// A process may exit or change namespaces during the scan. Try the
 		// next representative instead of mislabeling its successor's sockets.
 		if target.id != "unknown" {
@@ -200,6 +215,7 @@ func scanNamespace(ctx context.Context, proc string, target namespaceTarget, cur
 		return result
 	}
 	if target.id == current {
+		appendUnixDiagnostics(ctx, &result, all)
 		sockets, err := scanVSock(ctx, all)
 		if err != nil {
 			result.Warnings = append(result.Warnings, "vsock discovery unavailable: "+err.Error())
@@ -212,9 +228,9 @@ func scanNamespace(ctx context.Context, proc string, target namespaceTarget, cur
 	includeTables := len(result.Protocols) == 0
 	dump, err := scanNamespaceHelper(ctx, target, all, includeTables)
 	if err != nil {
-		kind := "vsock"
+		kind := "Unix socket diagnostics and vsock"
 		if includeTables {
-			kind = "socket tables and vsock"
+			kind = "socket tables, Unix diagnostics and vsock"
 		}
 		result.Warnings = append(result.Warnings, kind+" unavailable: "+err.Error())
 		return result

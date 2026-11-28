@@ -6,9 +6,10 @@ import (
 	"testing"
 	"time"
 
+	"sockets/internal/discovery"
+
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"sockets/internal/discovery"
 )
 
 func fixture() discovery.Socket {

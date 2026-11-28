@@ -3,15 +3,17 @@ package ui
 import (
 	"strings"
 
-	"github.com/gdamore/tcell/v2"
-	"github.com/rivo/tview"
 	"sockets/internal/discovery"
 	"sockets/internal/report"
+
+	"github.com/gdamore/tcell/v2"
+	"github.com/rivo/tview"
 )
 
 type resourceTableState struct {
 	column     int
 	descending bool
+	lastUsed   uint64
 }
 type resourceTableLayout struct {
 	id                  string
@@ -32,6 +34,8 @@ type detailDocument struct {
 	states    map[string]*resourceTableState
 	tables    []resourceTableLayout
 	context   report.Context
+	clock     uint64
+	headings  map[int]bool
 }
 
 type detailBuilder struct {
@@ -72,6 +76,10 @@ func (d *detailDocument) show(socket discovery.Socket) {
 func (d *detailDocument) clear(text string) {
 	d.hasSocket = false
 	d.tables = nil
+	d.headings = nil
+	d.socket = discovery.Socket{}
+	d.context = report.Context{}
+	d.states = map[string]*resourceTableState{}
 	d.view.SetText(text)
 }
 
@@ -81,6 +89,14 @@ func (d *detailDocument) render() {
 	}
 	text, tables := buildDetails(d.socket, d.colors, d)
 	d.tables = tables
+	d.headings = map[int]bool{}
+	marker := strings.SplitN(d.colors.heading(""), "]", 2)[0] + "]"
+	for line, content := range strings.Split(text, "\n") {
+		if strings.Contains(content, marker) {
+			d.headings[line] = true
+		}
+	}
+	d.pruneStates()
 	d.view.SetText(text)
 }
 
@@ -170,4 +186,31 @@ func (d *detailDocument) input(event *tcell.EventKey) *tcell.EventKey {
 		return nil
 	}
 	return event
+}
+
+const maxDetailSortStates = 512
+
+// Retain a small recent history, protecting all tables in the current view.
+// This also bounds the history if processes continuously exit and restart.
+func (d *detailDocument) pruneStates() {
+	d.clock++
+	active := make(map[string]bool, len(d.tables))
+	for _, table := range d.tables {
+		active[table.id] = true
+		table.state.lastUsed = d.clock
+	}
+	limit := max(maxDetailSortStates, len(active))
+	for len(d.states) > limit {
+		oldest := ""
+		var age uint64
+		for id, state := range d.states {
+			if !active[id] && (oldest == "" || state.lastUsed < age) {
+				oldest, age = id, state.lastUsed
+			}
+		}
+		if oldest == "" {
+			return
+		}
+		delete(d.states, oldest)
+	}
 }

@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"reflect"
+	"runtime"
 	"time"
 )
 
@@ -128,7 +129,12 @@ func Call(ctx context.Context, timeout time.Duration, name string, input any, ou
 		stdout := &cappedBuffer{limit: MaxBytes}
 		stderr := &cappedBuffer{limit: 32 << 10}
 		cmd.Stdout, cmd.Stderr = stdout, stderr
-		if err := cmd.Run(); err != nil {
+		// Linux Pdeathsig follows the creating thread, not just its process.
+		// Keep that thread alive until the child has been reaped.
+		runtime.LockOSThread()
+		runErr := cmd.Run()
+		runtime.UnlockOSThread()
+		if err := runErr; err != nil {
 			if ctx.Err() != nil {
 				err = ctx.Err()
 			} else {
@@ -171,6 +177,9 @@ func Call(ctx context.Context, timeout time.Duration, name string, input any, ou
 	}()
 	select {
 	case result := <-done:
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if result.err == nil {
 			reflect.ValueOf(output).Elem().Set(result.value)
 		}

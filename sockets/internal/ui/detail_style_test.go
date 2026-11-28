@@ -5,9 +5,10 @@ import (
 	"strings"
 	"testing"
 
+	"sockets/internal/discovery"
+
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"sockets/internal/discovery"
 )
 
 func TestDetailSemanticColorsAndNumbers(t *testing.T) {

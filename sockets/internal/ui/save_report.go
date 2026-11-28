@@ -7,9 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"sockets/internal/report"
+
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"sockets/internal/report"
 )
 
 type reportDialog struct {
@@ -21,6 +22,12 @@ type reportDialog struct {
 	payload  report.Report
 	saving   bool
 	cancel   context.CancelFunc
+	results  chan reportResult
+}
+
+type reportResult struct {
+	path string
+	err  error
 }
 
 // The shield keeps clicks in empty dialog space from reaching the main view.
@@ -38,7 +45,7 @@ func (v *view) openReport(document *detailDocument) {
 	if v.reportPopup != nil || document == nil || !document.hasSocket {
 		return
 	}
-	d := &reportDialog{v: v, document: document, previous: v.app.GetFocus()}
+	d := &reportDialog{v: v, document: document, previous: v.app.GetFocus(), results: make(chan reportResult, 1)}
 	d.payload = reportForDocument(document)
 	v.reportPopup = d
 	name := "app"
@@ -98,25 +105,41 @@ func (d *reportDialog) save() {
 	path, payload := d.path.GetText(), d.payload
 	d.message.SetText("Saving report… Esc cancels.")
 	go func() {
+		defer cancel()
 		saved, err := report.SaveContext(ctx, path, payload)
-		if ctx.Err() == nil {
-			d.v.post(ctx, func() {
-				if d.v.reportPopup != d {
-					return
-				}
-				d.saving = false
-				if err != nil {
-					d.message.SetText("Could not save report: " + plainTableCell(err.Error()) + "\nChoose another path or correct the error; Esc cancels.")
-					return
-				}
-				d.v.savedReport = saved
-				d.close()
-				d.document.view.SetTitle(" Application details · saved " + safe(filepath.Base(saved)) + " · s report ")
-				d.v.render(d.v.selectedKey())
-			})
+		if ctx.Err() != nil {
+			return
 		}
-		cancel()
+		// Each dialog has one in-flight save and a reserved result slot.
+		// Completion never competes with refreshes for the update queue.
+		select {
+		case d.results <- reportResult{saved, err}:
+		case <-ctx.Done():
+			return
+		}
+		// Keep retrying bounded wake attempts until accepted or the dialog
+		// closes. A temporarily full screen queue must not strand the result.
+		for !d.v.wake(ctx) {
+			if ctx.Err() != nil {
+				return
+			}
+		}
 	}()
+}
+
+func (d *reportDialog) finish(result reportResult) {
+	if d.v.reportPopup != d {
+		return
+	}
+	d.saving = false
+	if result.err != nil {
+		d.message.SetText("Could not save report: " + plainTableCell(result.err.Error()) + "\nChoose another path or correct the error; Esc cancels.")
+		return
+	}
+	d.v.savedReport = result.path
+	d.close()
+	d.document.view.SetTitle(" Application details · saved " + safe(filepath.Base(result.path)) + " · s report ")
+	d.v.render(d.v.selectedKey())
 }
 
 func reportForDocument(document *detailDocument) report.Report {

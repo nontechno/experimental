@@ -3,11 +3,15 @@
 package discovery
 
 import (
+	"context"
+	"debug/elf"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestImageGoMetadataAndCache(t *testing.T) {
@@ -57,7 +61,9 @@ func TestNativeImageDebugLanguageWithoutExecutingTarget(t *testing.T) {
 	if err := os.WriteFile(source, []byte("const char *version = \"9.9.9\"; int main(void) { return 99; }\n"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	if output, err := exec.Command(compiler, "-std=c11", "-g", "-o", executable, source).CombinedOutput(); err != nil {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if output, err := exec.CommandContext(ctx, compiler, "-std=c11", "-g", "-o", executable, source).CombinedOutput(); err != nil {
 		t.Fatalf("compile fixture: %v %s", err, output)
 	}
 	image := inspectImage(executable)
@@ -81,5 +87,28 @@ func TestNativeImageDebugLanguageWithoutExecutingTarget(t *testing.T) {
 	inspectImage(script)
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatal("image inspection executed the target")
+	}
+}
+
+func TestBoundedELFLibrariesMatchTrustedImage(t *testing.T) {
+	path, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	file, err := elf.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer file.Close()
+	got, err := imageLibraries(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want, err := file.ImportedLibraries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("libraries changed: %v != %v", got, want)
 	}
 }

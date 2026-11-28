@@ -30,8 +30,9 @@ func alignedDetailLine(cells []string, widths []int, right []bool) string {
 }
 
 type detailRow struct {
-	cells []string
-	right []bool
+	cells     []string
+	right     []bool
+	spanValue bool
 }
 
 func writeMetadataTable(b io.Writer, colors palette, headers []string, rows []detailRow) {
@@ -41,11 +42,19 @@ func writeMetadataTable(b io.Writer, colors palette, headers []string, rows []de
 	}
 	for _, row := range rows {
 		for i, cell := range row.cells {
+			if row.spanValue && i > 0 {
+				continue
+			}
 			widths[i] = max(widths[i], tview.TaggedStringWidth(cell))
 		}
 	}
 	fmt.Fprintln(b, colors.heading(alignedDetailLine(headers, widths, nil)))
 	for _, row := range rows {
+		if row.spanValue {
+			label := row.cells[0] + strings.Repeat(" ", max(0, widths[0]-tview.TaggedStringWidth(row.cells[0])))
+			fmt.Fprintln(b, " "+label+"  "+row.cells[1])
+			continue
+		}
 		fmt.Fprintln(b, " "+alignedDetailLine(row.cells, widths, row.right))
 	}
 }

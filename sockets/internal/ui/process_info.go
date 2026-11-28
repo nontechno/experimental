@@ -130,6 +130,9 @@ func imageSetting(key, value string) any {
 	return value
 }
 func buildIDValue(value string) any {
+	if strings.HasPrefix(value, "GNU:") {
+		return hexText(value)
+	}
 	for _, r := range value {
 		if !strings.ContainsRune("0123456789abcdefABCDEF", r) {
 			return value

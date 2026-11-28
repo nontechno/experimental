@@ -11,7 +11,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"syscall"
 
 	"golang.org/x/sys/unix"
 )
@@ -49,38 +48,13 @@ func readProcessResources(ctx context.Context, base string, p *Process, records 
 		if strings.HasPrefix(record.target, "socket:[") {
 			continue
 		}
-		fd := record.fd
-		file := ProcessFile{FD: &fd, Source: "fd", Path: record.target, Kind: "unknown", Access: "unknown"}
-		if record.err != nil {
-			file.Path = "(unavailable)"
-			file.Errors = append(file.Errors, "readlink: "+record.err.Error())
-		}
-		file.Name = resourceName(file.Path)
-		file.Deleted = strings.HasSuffix(file.Path, " (deleted)")
-		path := filepath.Join(base, "fd", strconv.Itoa(fd))
-		readFileStat(path, &file)
-		switch {
-		case strings.HasPrefix(file.Path, "pipe:["):
-			file.Kind = "pipe"
-		case strings.HasPrefix(file.Path, "anon_inode:"):
-			file.Kind = "anon_inode"
-		case isNetworkNamespace(file.Path):
-			file.Kind = "namespace"
-		}
-		readFDInfo(filepath.Join(base, "fdinfo", strconv.Itoa(fd)), &file)
-		p.Files = append(p.Files, file)
+		p.Files = append(p.Files, readDescriptor(base, record))
 	}
 	for _, ref := range []struct{ source, path string }{{"cwd", p.CWD}, {"root", p.Root}, {"exe", p.Executable}} {
 		if ref.path == "" {
 			continue
 		}
-		access := "n/a"
-		if ref.source == "exe" {
-			access = "execute"
-		}
-		file := ProcessFile{Source: ref.source, Name: resourceName(ref.path), Path: ref.path, Kind: "unknown", Access: access, Deleted: strings.HasSuffix(ref.path, " (deleted)")}
-		readFileStat(filepath.Join(base, ref.source), &file)
-		p.Files = append(p.Files, file)
+		p.Files = append(p.Files, readReference(base, ref.source, ref.path))
 	}
 	if err := readMappedFiles(ctx, filepath.Join(base, "maps"), p); err != nil {
 		if ctx.Err() != nil {
@@ -92,38 +66,6 @@ func readProcessResources(ctx context.Context, base string, p *Process, records 
 }
 
 func resourceName(path string) string { return filepath.Base(strings.TrimSuffix(path, " (deleted)")) }
-
-func readFileStat(path string, file *ProcessFile) {
-	info, err := os.Stat(path)
-	if err != nil {
-		file.Errors = append(file.Errors, "stat: "+err.Error())
-		return
-	}
-	mode := info.Mode()
-	file.Mode = mode.String()
-	size := info.Size()
-	file.Size = &size
-	switch {
-	case mode.IsRegular():
-		file.Kind = "file"
-	case mode.IsDir():
-		file.Kind = "directory"
-	case mode&os.ModeNamedPipe != 0:
-		file.Kind = "pipe"
-	case mode&os.ModeSocket != 0:
-		file.Kind = "socket"
-	case mode&os.ModeCharDevice != 0:
-		file.Kind = "char device"
-	case mode&os.ModeDevice != 0:
-		file.Kind = "block device"
-	default:
-		file.Kind = "other"
-	}
-	if stat, ok := info.Sys().(*syscall.Stat_t); ok {
-		file.Inode = stat.Ino
-		file.Device = fmt.Sprintf("%x:%x", unix.Major(uint64(stat.Dev)), unix.Minor(uint64(stat.Dev)))
-	}
-}
 
 func readFDInfo(path string, file *ProcessFile) {
 	f, err := os.Open(path)

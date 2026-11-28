@@ -27,6 +27,8 @@ func RunNamespaceHelper() {
 	if len(os.Args) != 4 || os.Args[1] != namespaceHelperFlag {
 		return
 	}
+	watchdog := time.AfterFunc(3*time.Second, func() { os.Exit(124) })
+	defer watchdog.Stop()
 	runtime.LockOSThread()
 	result := func() namespaceDump {
 		kind, err := unix.IoctlRetInt(3, unix.NS_GET_NSTYPE)
@@ -52,9 +54,10 @@ func RunNamespaceHelper() {
 		defer cancel()
 		dump := namespaceDump{Namespace: id, Sockets: []Socket{}, Protocols: []string{}, Warnings: []string{}}
 		if os.Args[2] == "all" {
-			dump = readSocketTables(ctx, "/proc/thread-self/net", all)
+			dump = readSocketTables(ctx, "/proc/thread-self/net", all, false)
 			dump.Namespace = id
 		}
+		appendUnixDiagnostics(ctx, &dump, all)
 		// Both /proc/thread-self/net and the netlink socket refer to this
 		// locked thread's namespace, even though the runtime has other threads.
 		sockets, err := scanVSock(ctx, all)
@@ -73,10 +76,6 @@ func RunNamespaceHelper() {
 }
 
 func scanNamespaceHelper(ctx context.Context, target namespaceTarget, all, includeTables bool) (namespaceDump, error) {
-	executable, err := os.Executable()
-	if err != nil {
-		return namespaceDump{}, err
-	}
 	var lastErr error
 	for _, ref := range target.refs {
 		file, err := os.Open(ref)
@@ -96,11 +95,13 @@ func scanNamespaceHelper(ctx context.Context, target namespaceTarget, all, inclu
 			mode = "all"
 		}
 		helperCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		command := exec.CommandContext(helperCtx, executable, namespaceHelperFlag, mode, strconv.FormatBool(all))
+		command := exec.CommandContext(helperCtx, "/proc/self/exe", namespaceHelperFlag, mode, strconv.FormatBool(all))
 		command.ExtraFiles = []*os.File{file}
 		command.WaitDelay = 100 * time.Millisecond
 		command.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL}
+		runtime.LockOSThread()
 		output, runErr := command.Output()
+		runtime.UnlockOSThread()
 		file.Close()
 		cancel()
 		if runErr != nil {

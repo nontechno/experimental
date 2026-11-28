@@ -1,7 +1,9 @@
 package report
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -78,5 +80,41 @@ func TestSavePrivateAndNeverOverwrite(t *testing.T) {
 	after, _ := os.ReadFile(path)
 	if string(before) != string(after) {
 		t.Fatal("existing report changed")
+	}
+}
+
+func TestReportDoesNotFollowOrReplaceDestinationSymlink(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "existing")
+	path := filepath.Join(dir, "report.md")
+	if err := os.WriteFile(target, []byte("keep"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(target, path); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := Save(path, fixtureReport()); !os.IsExist(err) {
+		t.Fatalf("symlink was not protected: %v", err)
+	}
+	data, err := os.ReadFile(target)
+	if err != nil || string(data) != "keep" {
+		t.Fatal("symlink target changed")
+	}
+	temps, err := filepath.Glob(filepath.Join(dir, ".sockets-report-*.tmp"))
+	if err != nil || len(temps) != 0 {
+		t.Fatalf("temporary files left after ordinary failure: %v %v", temps, err)
+	}
+}
+
+func TestCanceledSaveDoesNotCreateFiles(t *testing.T) {
+	dir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := SaveContext(ctx, filepath.Join(dir, "report.md"), fixtureReport()); !errors.Is(err, context.Canceled) {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("canceled save created files: %v %v", entries, err)
 	}
 }

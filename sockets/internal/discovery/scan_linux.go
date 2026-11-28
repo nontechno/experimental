@@ -46,38 +46,7 @@ func init() {
 func Scan(ctx context.Context, proc string, all bool) (Snapshot, error) {
 	var snapshot Snapshot
 	err := worker.Call(ctx, ScanTimeout, "scan", scanRequest{proc, all}, &snapshot)
-	if err == nil {
-		restoreSharedProcesses(&snapshot)
-	}
 	return snapshot, err
-}
-
-// JSON transport expands shared pointers. Re-intern identities to preserve
-// immutable shared process metadata and avoid repeated UI/CPU processing.
-func restoreSharedProcesses(snapshot *Snapshot) {
-	processes := map[int]*Process{}
-	parents := map[int]*ParentProcess{}
-	for i := range snapshot.Sockets {
-		for j := range snapshot.Sockets[i].Owners {
-			owner := &snapshot.Sockets[i].Owners[j]
-			if owner.Process == nil {
-				continue
-			}
-			p := owner.Process
-			if shared := processes[p.PID]; shared != nil {
-				owner.Process = shared
-				continue
-			}
-			processes[p.PID] = p
-			if p.Parent != nil {
-				if shared := parents[p.Parent.PID]; shared != nil {
-					p.Parent = shared
-				} else {
-					parents[p.Parent.PID] = p.Parent
-				}
-			}
-		}
-	}
 }
 
 func scan(ctx context.Context, proc string, all bool) (Snapshot, error) {
@@ -155,6 +124,7 @@ func scan(ctx context.Context, proc string, all bool) (Snapshot, error) {
 		}
 		s.Sockets = visible
 	}
+	sort.Slice(s.Namespaces, func(i, j int) bool { return s.Namespaces[i].ID < s.Namespaces[j].ID })
 	sort.Slice(s.Sockets, func(i, j int) bool { return s.Sockets[i].Key() < s.Sockets[j].Key() })
 	s.Duration = time.Since(start)
 	return s, nil
@@ -182,9 +152,13 @@ type namespaceDump struct {
 	Error     string   `json:"error,omitempty"`
 }
 
-func readSocketTables(ctx context.Context, netDir string, all bool) namespaceDump {
+func readSocketTables(ctx context.Context, netDir string, all, fixtureUnix bool) namespaceDump {
 	s := namespaceDump{Sockets: []Socket{}, Protocols: []string{}, Warnings: []string{}}
-	for _, proto := range []string{"tcp", "tcp6", "udp", "udp6", "unix"} {
+	protocols := []string{"tcp", "tcp6", "udp", "udp6"}
+	if fixtureUnix {
+		protocols = append(protocols, "unix")
+	}
+	for _, proto := range protocols {
 		if ctx.Err() != nil {
 			return s
 		}
@@ -305,6 +279,7 @@ func inetAddress(s string) (string, error) {
 	return net.JoinHostPort(net.IP(b).String(), uintString(port)), nil
 }
 
+// Synthetic proc fixtures only. Production uses binary Unix diagnostics.
 // Split only the seven fixed fields: a Unix path may contain spaces.
 func parseUnix(line string, all bool) (Socket, bool, error) {
 	f := make([]string, 0, 7)

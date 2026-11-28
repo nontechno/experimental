@@ -10,9 +10,10 @@ import (
 	"time"
 	"unicode"
 
+	"sockets/internal/discovery"
+
 	"github.com/gdamore/tcell/v2"
 	"github.com/rivo/tview"
-	"sockets/internal/discovery"
 )
 
 type request struct{ all, paused bool }
@@ -54,6 +55,15 @@ func Run(ctx context.Context, interval time.Duration, all bool, filter string, l
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	v.ctx = ctx
+	terminal, err := newTerminalScreen(ctx)
+	if err != nil {
+		return err
+	}
+	v.app.SetScreen(terminal)
+	if terminal.initError != nil {
+		return terminal.initError
+	}
+	terminal.EnableMouse()
 	var once sync.Once
 	v.app.SetBeforeDrawFunc(func(screen tcell.Screen) bool {
 		once.Do(func() {
@@ -258,7 +268,7 @@ func (v *view) worker(ctx context.Context, interval time.Duration, opts request,
 			key := v.selectedKey()
 			v.snapshot = snapshot
 			v.render(key)
-		}) {
+		}) && ctx.Err() != nil {
 			return
 		}
 		if err == nil {

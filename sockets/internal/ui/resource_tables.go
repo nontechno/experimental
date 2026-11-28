@@ -8,8 +8,9 @@ import (
 	"strings"
 	"unicode"
 
-	"github.com/rivo/tview"
 	"sockets/internal/discovery"
+
+	"github.com/rivo/tview"
 )
 
 var appSocketHeaders = []string{"FD(S)", "PROTO", "TYPE", "STATE", "NAMESPACE", "LOCAL / PATH", "REMOTE", "RX", "TX", "INODE"}

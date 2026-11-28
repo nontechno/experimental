@@ -62,6 +62,7 @@ func (v *view) applyTheme() {
 func (v *view) paintSectionBackgrounds(screen tcell.Screen) {
 	name, page := v.pages.GetFrontPage()
 	var text *tview.TextView
+	var document *detailDocument
 	switch name {
 	case "main":
 		x, y, width, height := v.table.GetInnerRect()
@@ -69,14 +70,21 @@ func (v *view) paintSectionBackgrounds(screen tcell.Screen) {
 			v.paintHeadingRow(screen, x, y, width)
 		}
 		text = v.detail
+		document = v.detailDocument
 	case "overlay":
 		text, _ = page.(*tview.TextView)
+		document = v.overlayDocument
 	}
 	if text == nil {
 		return
 	}
 	x, y, width, height := text.GetInnerRect()
+	scrollRow, _ := text.GetScrollOffset()
 	for row := y; row < y+height; row++ {
+		if document != nil && document.headings[row-y+scrollRow] {
+			v.paintHeadingRow(screen, x, row, width)
+			continue
+		}
 		for column := x; column < x+width; column++ {
 			_, _, style, _ := screen.GetContent(column, row)
 			_, background, _ := style.Decompose()

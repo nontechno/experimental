@@ -22,7 +22,7 @@ type runtimeHost struct {
 
 func readRuntimeHost(proc string) runtimeHost {
 	h := runtimeHost{}
-	if data, err := os.ReadFile(filepath.Join(proc, "self/auxv")); err == nil {
+	if data, err := readMetadata(filepath.Join(proc, "self/auxv")); err == nil {
 		word := strconv.IntSize / 8
 		value := func(b []byte) uint64 {
 			if word == 8 {
@@ -40,7 +40,7 @@ func readRuntimeHost(proc string) runtimeHost {
 	if h.ticks == 0 {
 		h.errors = append(h.errors, "AT_CLKTCK unavailable; CPU time and uptime cannot be computed")
 	}
-	if data, err := os.ReadFile(filepath.Join(proc, "uptime")); err == nil {
+	if data, err := readMetadata(filepath.Join(proc, "uptime")); err == nil {
 		fields := strings.Fields(string(data))
 		if len(fields) > 0 {
 			if n, err := strconv.ParseFloat(fields[0], 64); err == nil && n >= 0 && !math.IsInf(n, 0) && !math.IsNaN(n) {
@@ -51,7 +51,7 @@ func readRuntimeHost(proc string) runtimeHost {
 	if h.uptime == nil {
 		h.errors = append(h.errors, "system uptime unavailable")
 	}
-	if data, err := os.ReadFile(filepath.Join(proc, "meminfo")); err == nil {
+	if data, err := readMetadata(filepath.Join(proc, "meminfo")); err == nil {
 		for _, line := range strings.Split(string(data), "\n") {
 			if key, value, ok := strings.Cut(line, ":"); ok && key == "MemTotal" {
 				h.memory = statusBytes(value)
@@ -103,7 +103,7 @@ func readRuntime(base string, p *Process, host runtimeHost) *RuntimeInfo {
 			r.IOWriteBytes = &n
 		}
 	}
-	data, err := os.ReadFile(filepath.Join(base, "stat"))
+	data, err := readMetadata(filepath.Join(base, "stat"))
 	if err != nil {
 		r.Errors = append(r.Errors, "stat: "+err.Error())
 		return r
@@ -147,12 +147,30 @@ func parseRuntimeStat(r *RuntimeInfo, line string, host runtimeHost) error {
 	if r.StartTicks, err = read(19); err != nil {
 		return err
 	}
-	r.MinorFaults, _ = read(7)
-	r.MajorFaults, _ = read(9)
-	r.Priority, _ = strconv.ParseInt(fields[15], 10, 64)
-	r.Nice, _ = strconv.ParseInt(fields[16], 10, 64)
+	if r.MinorFaults, err = read(7); err != nil {
+		return err
+	}
+	if r.MajorFaults, err = read(9); err != nil {
+		return err
+	}
+	signed := func(index int) (int64, error) {
+		n, err := strconv.ParseInt(fields[index], 10, 64)
+		if err != nil {
+			return 0, fmt.Errorf("stat field %d: %w", index+3, err)
+		}
+		return n, nil
+	}
+	if r.Priority, err = signed(15); err != nil {
+		return err
+	}
+	if r.Nice, err = signed(16); err != nil {
+		return err
+	}
 	if r.Threads == 0 {
-		r.Threads, _ = strconv.Atoi(fields[17])
+		r.Threads, err = strconv.Atoi(fields[17])
+		if err != nil || r.Threads < 0 {
+			return fmt.Errorf("invalid stat thread count %q", fields[17])
+		}
 	}
 	if r.VirtualBytes == nil {
 		if n, err := read(20); err == nil {

@@ -10,6 +10,7 @@ type Socket struct {
 	Type            string  `json:"type"`
 	State           string  `json:"state"`
 	Local           string  `json:"local"`
+	LocalBytes      []byte  `json:"local_bytes,omitempty"`
 	Remote          string  `json:"remote,omitempty"`
 	Inode           uint64  `json:"inode"`
 	UID             string  `json:"uid,omitempty"`

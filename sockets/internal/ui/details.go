@@ -83,7 +83,8 @@ func writeMap(b io.Writer, title string, m map[string]string, colors palette) {
 			value, units = fields[0], fields[1]
 			hasUnits = true
 		}
-		rows = append(rows, detailRow{cells: []string{colors.styled(plainTableCell(k+":"), "label"), colors.styled(plainTableCell(value), role), colors.styled(units, "value")}, right: []bool{false, role == "decimal" || role == "hex" || role == "octal", false}})
+		cell := colors.styled(plainTableCell(value), role)
+		rows = append(rows, detailRow{cells: []string{colors.styled(plainTableCell(k+":"), "label"), cell, colors.styled(units, "value")}, right: []bool{false, role == "decimal" || role == "hex" || role == "octal", false}, spanValue: units == "" && tview.TaggedStringWidth(cell) > 96})
 	}
 	headers := []string{"Field", "Value", "Unit"}
 	if !hasUnits {

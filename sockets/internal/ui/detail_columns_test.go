@@ -47,3 +47,17 @@ func TestResourceNumericColumnsRightAlign(t *testing.T) {
 		}
 	}
 }
+
+func TestLongStatusListDoesNotPadEveryScalarRow(t *testing.T) {
+	var b strings.Builder
+	writeMap(&b, "Status", map[string]string{"Groups": strings.Repeat("10000 ", 1000), "Pid": "42", "Threads": "2", "VmRSS": "1234 kB"}, theme(false))
+	text := tview.NewTextView().SetDynamicColors(true).SetText(b.String()).GetText(true)
+	for _, line := range strings.Split(text, "\n") {
+		if strings.Contains(line, "Pid:") && strings.LastIndex(line, "42") > 80 {
+			t.Fatal("long list pushed scalar outside a normal viewport")
+		}
+	}
+	if len(text) > 10000 || strings.Count(text, "10,000") != 1000 {
+		t.Fatal("long list was expanded with excessive padding or truncated")
+	}
+}

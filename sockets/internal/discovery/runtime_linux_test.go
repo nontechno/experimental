@@ -90,3 +90,17 @@ func TestCPUIntervalAndPIDReuse(t *testing.T) {
 		t.Fatal("short stat was accepted")
 	}
 }
+
+func TestRuntimeRejectsMalformedSchedulingAndFaultCounters(t *testing.T) {
+	for _, index := range []int{7, 9, 15, 16, 17} {
+		fields := make([]string, 22)
+		for i := range fields {
+			fields[i] = "0"
+		}
+		fields[0] = "S"
+		fields[index] = "invalid"
+		if err := parseRuntimeStat(&RuntimeInfo{}, "42 (app) "+strings.Join(fields, " "), runtimeHost{}); err == nil {
+			t.Fatalf("invalid stat field %d was reported as zero", index+3)
+		}
+	}
+}
