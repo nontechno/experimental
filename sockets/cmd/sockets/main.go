@@ -1,0 +1,52 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"os"
+	"os/signal"
+	"runtime"
+	"syscall"
+	"time"
+
+	"sockets/internal/discovery"
+	"sockets/internal/ui"
+)
+
+func main() {
+	discovery.RunNamespaceHelper()
+	interval := flag.Duration("interval", 2*time.Second, "automatic refresh interval (0 disables)")
+	all := flag.Bool("all", false, "also show connected and unnamed sockets")
+	jsonOutput := flag.Bool("json", false, "print a single JSON snapshot and exit")
+	filter := flag.String("filter", "", "initial case-insensitive text filter")
+	light := flag.Bool("light", false, "use a light terminal UI theme")
+	flag.Parse()
+	if flag.NArg() != 0 || *interval < 0 {
+		fmt.Fprintln(os.Stderr, "usage: sockets [-interval 2s] [-all] [-json] [-filter text] [-light]")
+		os.Exit(2)
+	}
+	if runtime.GOOS != "linux" {
+		fmt.Fprintln(os.Stderr, "sockets requires Linux")
+		os.Exit(1)
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	var err error
+	if *jsonOutput {
+		var snapshot discovery.Snapshot
+		snapshot, err = discovery.Scan(ctx, "/proc", *all)
+		if err == nil {
+			enc := json.NewEncoder(os.Stdout)
+			enc.SetIndent("", "  ")
+			err = enc.Encode(snapshot)
+		}
+	} else {
+		err = ui.Run(ctx, *interval, *all, *filter, *light)
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "sockets:", err)
+		os.Exit(1)
+	}
+}
